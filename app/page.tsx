@@ -896,7 +896,7 @@ export default function Home() {
   }
 
   function getModelUnavailableMessage() {
-    return canRunModels ? "" : "Connect OpenRouter key to run models.";
+    return canRunModels ? "" : "Please connect your OpenRouter API key to use models.";
   }
 
   async function testOpenRouterConnection() {
@@ -2047,7 +2047,7 @@ export default function Home() {
               {!canRunModels && (
                 <p className="mt-2 flex items-center gap-2 px-3 text-xs text-amber-600 dark:text-amber-300">
                   <AlertTriangle className="h-4 w-4" />
-                  Connect OpenRouter key to run models.
+                  Please connect your OpenRouter API key to use models.
                 </p>
               )}
 

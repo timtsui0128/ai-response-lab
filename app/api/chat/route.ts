@@ -209,7 +209,7 @@ function getOpenRouterKey(apiKeys: unknown) {
 
 async function callModel(model: string, prompt: string, attachments: Attachment[], maxTokens: number, apiKey: string) {
   if (!apiKey) {
-    throw new Error("Please connect your OpenRouter API key.");
+    throw new Error("Please connect your OpenRouter API key to use models.");
   }
 
   const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
