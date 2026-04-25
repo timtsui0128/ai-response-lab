@@ -1,0 +1,98 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f8f8f7;
+  --foreground: #171717;
+  --app-bg: #f8f8f7;
+  --app-panel: #ffffff;
+  --app-panel-muted: #f1f1ef;
+  --app-sidebar: #f3f3f1;
+  --app-border: rgb(23 23 23 / 0.1);
+  --app-text: #171717;
+  --app-muted: #6b6b76;
+  --app-soft: rgb(23 23 23 / 0.045);
+  --app-soft-hover: rgb(23 23 23 / 0.075);
+  --app-inverse: #171717;
+  --app-inverse-text: #ffffff;
+  --app-user: #2563eb;
+  --app-user-text: #ffffff;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #070708;
+    --foreground: #f4f4f5;
+    --app-bg: #070708;
+    --app-panel: #111113;
+    --app-panel-muted: #17181c;
+    --app-sidebar: #0d0d0f;
+    --app-border: rgb(255 255 255 / 0.085);
+    --app-text: #f4f4f5;
+    --app-muted: #a1a1aa;
+    --app-soft: rgb(255 255 255 / 0.03);
+    --app-soft-hover: rgb(255 255 255 / 0.07);
+    --app-inverse: #ffffff;
+    --app-inverse-text: #050507;
+    --app-user: #3b82f6;
+    --app-user-text: #ffffff;
+  }
+}
+
+:root[data-theme="light"] {
+  --background: #f8f8f7;
+  --foreground: #171717;
+  --app-bg: #f8f8f7;
+  --app-panel: #ffffff;
+  --app-panel-muted: #f1f1ef;
+  --app-sidebar: #f3f3f1;
+  --app-border: rgb(23 23 23 / 0.1);
+  --app-text: #171717;
+  --app-muted: #6b6b76;
+  --app-soft: rgb(23 23 23 / 0.045);
+  --app-soft-hover: rgb(23 23 23 / 0.075);
+  --app-inverse: #171717;
+  --app-inverse-text: #ffffff;
+  --app-user: #2563eb;
+  --app-user-text: #ffffff;
+}
+
+:root[data-theme="dark"] {
+  --background: #070708;
+  --foreground: #f4f4f5;
+  --app-bg: #070708;
+  --app-panel: #111113;
+  --app-panel-muted: #17181c;
+  --app-sidebar: #0d0d0f;
+  --app-border: rgb(255 255 255 / 0.085);
+  --app-text: #f4f4f5;
+  --app-muted: #a1a1aa;
+  --app-soft: rgb(255 255 255 / 0.03);
+  --app-soft-hover: rgb(255 255 255 / 0.07);
+  --app-inverse: #ffffff;
+  --app-inverse-text: #050507;
+  --app-user: #3b82f6;
+  --app-user-text: #ffffff;
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+::selection {
+  background: rgb(59 130 246 / 0.28);
+}
+
+.katex,
+.katex-display {
+  position: relative;
+  z-index: 0;
+}

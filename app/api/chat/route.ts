@@ -1,0 +1,282 @@
+import { NextRequest, NextResponse } from "next/server";
+
+type ContentPart = {
+  type?: string;
+  text?: string;
+  content?: string;
+};
+
+type Attachment = {
+  kind?: "image" | "text" | "pdf";
+  name?: string;
+  dataUrl?: string;
+  text?: string;
+};
+
+const NORMAL_OUTPUT_TOKENS = 400;
+const COMPARE_OUTPUT_TOKENS = 300;
+const LONG_INPUT_OUTPUT_TOKENS = 600;
+const LONG_INPUT_CHARACTER_THRESHOLD = 2500;
+
+function extractTextFromContent(content: unknown) {
+  if (typeof content === "string") {
+    return content;
+  }
+
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") {
+          return part;
+        }
+
+        if (part && typeof part === "object") {
+          const contentPart = part as ContentPart;
+          return contentPart.text || contentPart.content || "";
+        }
+
+        return "";
+      })
+      .join("")
+      .trim();
+  }
+
+  return "";
+}
+
+function extractModelOutput(data: unknown) {
+  if (!data || typeof data !== "object") {
+    return "";
+  }
+
+  const responseData = data as {
+    error?: { message?: string };
+    choices?: Array<{
+      message?: {
+        content?: unknown;
+        reasoning?: unknown;
+      };
+      text?: string;
+      delta?: {
+        content?: unknown;
+      };
+    }>;
+    output_text?: string;
+  };
+
+  if (responseData.error?.message) {
+    return `Error: ${responseData.error.message}`;
+  }
+
+  if (responseData.output_text) {
+    return responseData.output_text;
+  }
+
+  const choice = responseData.choices?.[0];
+  if (!choice) {
+    return "";
+  }
+
+  return (
+    extractTextFromContent(choice.message?.content) ||
+    extractTextFromContent(choice.delta?.content) ||
+    choice.text ||
+    extractTextFromContent(choice.message?.reasoning)
+  );
+}
+
+function getOpenRouterErrorMessage(status: number, statusText: string, errorText: string) {
+  try {
+    const data = JSON.parse(errorText) as {
+      error?: {
+        message?: string;
+      };
+      message?: string;
+    };
+
+    if (data.error?.message) {
+      return `OpenRouter API error: ${status} ${statusText} - ${data.error.message}`;
+    }
+
+    if (data.message) {
+      return `OpenRouter API error: ${status} ${statusText} - ${data.message}`;
+    }
+  } catch {
+    // Fall through to the raw text when OpenRouter does not return JSON.
+  }
+
+  return `OpenRouter API error: ${status} ${statusText} - ${errorText}`;
+}
+
+function buildPromptWithAttachments(prompt: string, attachments: Attachment[]) {
+  const textAttachments = attachments.filter((attachment) => attachment.kind === "text" && attachment.text);
+  const pdfAttachments = attachments.filter((attachment) => attachment.kind === "pdf");
+  const sections = [prompt.trim()];
+
+  for (const attachment of textAttachments) {
+    sections.push(
+      [
+        `Attached file: ${attachment.name || "untitled"}`,
+        "```",
+        attachment.text?.trim() || "",
+        "```",
+      ].join("\n")
+    );
+  }
+
+  for (const attachment of pdfAttachments) {
+    sections.push(
+      `Attached file: ${attachment.name || "PDF"}\nPDF parsing coming soon. Please ask the user to paste text or upload a txt/md/csv file for now.`
+    );
+  }
+
+  return sections.filter(Boolean).join("\n\n");
+}
+
+function hasLongInput(prompt: string, attachments: Attachment[]) {
+  const textLength =
+    prompt.length +
+    attachments.reduce((total, attachment) => total + (attachment.text?.length || 0), 0);
+
+  return textLength > LONG_INPUT_CHARACTER_THRESHOLD || attachments.some((attachment) => attachment.kind === "text");
+}
+
+function getMaxOutputTokens({
+  prompt,
+  attachments,
+  models,
+  mode,
+}: {
+  prompt: string;
+  attachments: Attachment[];
+  models: string[];
+  mode?: string;
+}) {
+  if (hasLongInput(prompt, attachments)) {
+    return LONG_INPUT_OUTPUT_TOKENS;
+  }
+
+  if (mode === "compare" || models.length > 1) {
+    return COMPARE_OUTPUT_TOKENS;
+  }
+
+  return NORMAL_OUTPUT_TOKENS;
+}
+
+function buildMessageContent(prompt: string, attachments: Attachment[]) {
+  const imageAttachments = attachments.filter((attachment) => attachment.kind === "image" && attachment.dataUrl);
+  const text =
+    buildPromptWithAttachments(prompt, attachments) ||
+    (imageAttachments.length > 0 ? "Please review the attached image." : "");
+
+  if (imageAttachments.length === 0) {
+    return text;
+  }
+
+  return [
+    { type: "text", text },
+    ...imageAttachments.map((attachment) => ({
+      type: "image_url",
+      image_url: {
+        url: attachment.dataUrl,
+      },
+    })),
+  ];
+}
+
+function getRequestOpenRouterKey(apiKeys: unknown) {
+  if (!apiKeys || typeof apiKeys !== "object") {
+    return "";
+  }
+
+  const apiKey = (apiKeys as { openrouter?: unknown }).openrouter;
+  return typeof apiKey === "string" ? apiKey.trim() : "";
+}
+
+function getOpenRouterKey(apiKeys: unknown) {
+  const userKey = getRequestOpenRouterKey(apiKeys);
+
+  if (userKey) {
+    return userKey;
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    return process.env.OPENROUTER_API_KEY || "";
+  }
+
+  return "";
+}
+
+async function callModel(model: string, prompt: string, attachments: Attachment[], maxTokens: number, apiKey: string) {
+  if (!apiKey) {
+    throw new Error("Please connect your OpenRouter API key.");
+  }
+
+  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "http://localhost:3000",
+      "X-Title": "Model Compare",
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "user", content: buildMessageContent(prompt, attachments) }],
+      max_tokens: maxTokens,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(getOpenRouterErrorMessage(response.status, response.statusText, errorText));
+  }
+
+  const data = await response.json();
+
+  return extractModelOutput(data) || "No content in response";
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const { prompt, models, mode } = body;
+    const attachments = Array.isArray(body.attachments) ? (body.attachments as Attachment[]) : [];
+    const openRouterKey = getOpenRouterKey(body.apiKeys);
+
+    if (
+      (typeof prompt !== "string" || !prompt.trim()) &&
+      attachments.filter((attachment) => attachment.kind === "image" || attachment.kind === "text").length === 0
+    ) {
+      return NextResponse.json({ error: "Prompt or attachment is required" }, { status: 400 });
+    }
+
+    if (!Array.isArray(models) || models.length === 0) {
+      return NextResponse.json({ error: "At least one model is required" }, { status: 400 });
+    }
+
+    const maxTokens = getMaxOutputTokens({
+      prompt: prompt || "",
+      attachments,
+      models,
+      mode,
+    });
+
+    const results = await Promise.all(
+      models.map(async (model: string) => {
+        try {
+          const output = await callModel(model, prompt || "", attachments, maxTokens, openRouterKey);
+          return { model, output };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Unknown model error";
+          return { model, output: `Error: ${message}` };
+        }
+      })
+    );
+
+    return NextResponse.json({ results });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown API error";
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}
