@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
+import type { TextItem } from "pdfjs-dist/types/src/display/api";
 import {
   AlertTriangle,
   ArrowDown,
@@ -189,6 +190,9 @@ const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
 const TEXT_TYPES = ["text/plain", "text/markdown", "text/csv"];
 const TEXT_EXTENSIONS = [".txt", ".md", ".csv"];
 const DEV_OPENROUTER_FALLBACK = process.env.NODE_ENV === "development";
+const PDF_MAX_PAGES = 12;
+const PDF_MAX_CHARACTERS = 24000;
+let pdfWorkerConfigured = false;
 
 type Result = {
   model: string;
@@ -204,6 +208,8 @@ type Attachment = {
   dataUrl?: string;
   text?: string;
   warning?: string;
+  pageCount?: number;
+  includedPages?: number;
 };
 
 type ChatResponse = {
@@ -334,6 +340,22 @@ function formatFileSize(size: number) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function getAttachmentDescription(attachment: Attachment) {
+  if (attachment.kind === "pdf") {
+    const pageText = attachment.pageCount
+      ? `${attachment.includedPages || attachment.pageCount}/${attachment.pageCount} pages`
+      : "PDF";
+    const textSize = attachment.text ? `${attachment.text.length.toLocaleString()} chars extracted` : "No text extracted";
+    return [pageText, textSize, formatFileSize(attachment.size), attachment.warning].filter(Boolean).join(" · ");
+  }
+
+  if (attachment.warning) {
+    return attachment.warning;
+  }
+
+  return formatFileSize(attachment.size);
+}
+
 function readFileAsDataUrl(file: File) {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -350,6 +372,97 @@ function readFileAsText(file: File) {
     reader.onerror = () => reject(reader.error);
     reader.readAsText(file);
   });
+}
+
+function normalizePdfPageText(text: string) {
+  return text
+    .replace(/\s+/g, " ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .trim();
+}
+
+async function loadPdfJs() {
+  const pdfjsLib = await import("pdfjs-dist");
+
+  if (!pdfWorkerConfigured) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+      "pdfjs-dist/build/pdf.worker.min.mjs",
+      import.meta.url
+    ).toString();
+    pdfWorkerConfigured = true;
+  }
+
+  return pdfjsLib;
+}
+
+async function readPdfAsText(file: File) {
+  const pdfjsLib = await loadPdfJs();
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
+  const pageCount = pdf.numPages;
+  const maxPages = Math.min(pageCount, PDF_MAX_PAGES);
+  const pages: string[] = [];
+  let includedPages = 0;
+  let characterCount = 0;
+  let hitCharacterLimit = false;
+
+  for (let pageNumber = 1; pageNumber <= maxPages; pageNumber += 1) {
+    const page = await pdf.getPage(pageNumber);
+    const textContent = await page.getTextContent();
+    const pageText = normalizePdfPageText(
+      textContent.items
+        .map((item) => ("str" in item ? (item as TextItem).str : ""))
+        .join(" ")
+    );
+
+    if (!pageText) {
+      includedPages = pageNumber;
+      continue;
+    }
+
+    const pageSection = `Page ${pageNumber}\n${pageText}`;
+    const remainingCharacters = PDF_MAX_CHARACTERS - characterCount;
+
+    if (remainingCharacters <= 0) {
+      hitCharacterLimit = true;
+      break;
+    }
+
+    if (pageSection.length > remainingCharacters) {
+      pages.push(pageSection.slice(0, remainingCharacters).trim());
+      characterCount = PDF_MAX_CHARACTERS;
+      includedPages = pageNumber;
+      hitCharacterLimit = true;
+      break;
+    }
+
+    pages.push(pageSection);
+    characterCount += pageSection.length;
+    includedPages = pageNumber;
+  }
+
+  await pdf.destroy();
+
+  const warnings = [];
+
+  if (pageCount > includedPages) {
+    warnings.push(`Large PDF detected. Only first ${includedPages} of ${pageCount} pages included.`);
+  }
+
+  if (hitCharacterLimit) {
+    warnings.push(`PDF text was truncated to ${PDF_MAX_CHARACTERS.toLocaleString()} characters.`);
+  }
+
+  if (pages.length === 0) {
+    warnings.push("No readable text found. This PDF may be scanned or image-based.");
+  }
+
+  return {
+    text: pages.join("\n\n"),
+    pageCount,
+    includedPages,
+    warning: warnings.join(" "),
+  };
 }
 
 function isTextFile(file: File) {
@@ -728,12 +841,16 @@ function AttachmentPreview({
       ) : (
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--app-panel)] text-[var(--app-muted)]">
-            {attachment.kind === "pdf" ? <AlertTriangle className="h-5 w-5" /> : <FileText className="h-5 w-5" />}
+            {attachment.kind === "pdf" && attachment.warning ? (
+              <AlertTriangle className="h-5 w-5" />
+            ) : (
+              <FileText className="h-5 w-5" />
+            )}
           </div>
           <div className="min-w-0">
             <p className="truncate text-sm font-medium text-[var(--app-text)]">{attachment.name}</p>
             <p className="mt-1 text-xs text-[var(--app-muted)]">
-              {attachment.warning || formatFileSize(attachment.size)}
+              {getAttachmentDescription(attachment)}
             </p>
           </div>
         </div>
@@ -977,14 +1094,33 @@ export default function Home() {
         }
 
         if (file.type === "application/pdf" || lowerName.endsWith(".pdf")) {
-          return {
-            id: createId("attachment"),
-            kind: "pdf" as const,
-            name: file.name,
-            type: file.type || "application/pdf",
-            size: file.size,
-            warning: "PDF parsing coming soon",
-          };
+          try {
+            const pdf = await readPdfAsText(file);
+
+            return {
+              id: createId("attachment"),
+              kind: "pdf" as const,
+              name: file.name,
+              type: file.type || "application/pdf",
+              size: file.size,
+              text: pdf.text,
+              warning: pdf.warning,
+              pageCount: pdf.pageCount,
+              includedPages: pdf.includedPages,
+            };
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "Could not read this PDF";
+
+            return {
+              id: createId("attachment"),
+              kind: "pdf" as const,
+              name: file.name,
+              type: file.type || "application/pdf",
+              size: file.size,
+              text: "",
+              warning: `Could not extract PDF text: ${message}`,
+            };
+          }
         }
 
         return {
@@ -1806,7 +1942,7 @@ export default function Home() {
                                   <div className="min-w-0">
                                     <p className="truncate font-medium">{attachment.name}</p>
                                     <p className="text-xs opacity-80">
-                                      {attachment.warning || formatFileSize(attachment.size)}
+                                      {getAttachmentDescription(attachment)}
                                     </p>
                                   </div>
                                 </div>

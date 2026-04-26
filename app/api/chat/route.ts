@@ -11,6 +11,9 @@ type Attachment = {
   name?: string;
   dataUrl?: string;
   text?: string;
+  warning?: string;
+  pageCount?: number;
+  includedPages?: number;
 };
 
 const NORMAL_OUTPUT_TOKENS = 400;
@@ -111,10 +114,10 @@ function getOpenRouterErrorMessage(status: number, statusText: string, errorText
 function buildPromptWithAttachments(prompt: string, attachments: Attachment[]) {
   const textAttachments = attachments.filter((attachment) => attachment.kind === "text" && attachment.text);
   const pdfAttachments = attachments.filter((attachment) => attachment.kind === "pdf");
-  const sections = [prompt.trim()];
+  const documentSections: string[] = [];
 
   for (const attachment of textAttachments) {
-    sections.push(
+    documentSections.push(
       [
         `Attached file: ${attachment.name || "untitled"}`,
         "```",
@@ -125,12 +128,35 @@ function buildPromptWithAttachments(prompt: string, attachments: Attachment[]) {
   }
 
   for (const attachment of pdfAttachments) {
-    sections.push(
-      `Attached file: ${attachment.name || "PDF"}\nPDF parsing coming soon. Please ask the user to paste text or upload a txt/md/csv file for now.`
+    const pageSummary =
+      attachment.pageCount && attachment.includedPages
+        ? `Pages included: ${attachment.includedPages} of ${attachment.pageCount}`
+        : "";
+    const warning = attachment.warning ? `Note: ${attachment.warning}` : "";
+    const documentText = attachment.text?.trim();
+
+    documentSections.push(
+      [
+        `User uploaded PDF: ${attachment.name || "PDF"}`,
+        pageSummary,
+        warning,
+        documentText
+          ? ["[document text]", documentText, "[/document text]"].join("\n")
+          : "No readable PDF text was extracted. Ask the user to upload a text-based PDF or paste the document text.",
+      ]
+        .filter(Boolean)
+        .join("\n")
     );
   }
 
-  return sections.filter(Boolean).join("\n\n");
+  if (documentSections.length === 0) {
+    return prompt.trim();
+  }
+
+  return [
+    ...documentSections,
+    ["User question:", prompt.trim() || "Please analyze the uploaded document."].join("\n"),
+  ].join("\n\n");
 }
 
 function hasLongInput(prompt: string, attachments: Attachment[]) {
@@ -138,7 +164,10 @@ function hasLongInput(prompt: string, attachments: Attachment[]) {
     prompt.length +
     attachments.reduce((total, attachment) => total + (attachment.text?.length || 0), 0);
 
-  return textLength > LONG_INPUT_CHARACTER_THRESHOLD || attachments.some((attachment) => attachment.kind === "text");
+  return (
+    textLength > LONG_INPUT_CHARACTER_THRESHOLD ||
+    attachments.some((attachment) => attachment.kind === "text" || attachment.kind === "pdf")
+  );
 }
 
 function getMaxOutputTokens({
@@ -246,7 +275,12 @@ export async function POST(req: NextRequest) {
 
     if (
       (typeof prompt !== "string" || !prompt.trim()) &&
-      attachments.filter((attachment) => attachment.kind === "image" || attachment.kind === "text").length === 0
+      attachments.filter(
+        (attachment) =>
+          attachment.kind === "image" ||
+          attachment.kind === "text" ||
+          (attachment.kind === "pdf" && attachment.text)
+      ).length === 0
     ) {
       return NextResponse.json({ error: "Prompt or attachment is required" }, { status: 400 });
     }
