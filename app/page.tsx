@@ -192,6 +192,10 @@ const TEXT_EXTENSIONS = [".txt", ".md", ".csv"];
 const DEV_OPENROUTER_FALLBACK = process.env.NODE_ENV === "development";
 const PDF_MAX_PAGES = 12;
 const PDF_MAX_CHARACTERS = 24000;
+const MEMORY_MAX_TURNS = 10;
+const MEMORY_MAX_ESTIMATED_TOKENS = 5500;
+const MEMORY_ATTACHMENT_TEXT_CHARACTERS = 5000;
+const MEMORY_ASSISTANT_OUTPUT_CHARACTERS = 3500;
 let pdfWorkerConfigured = false;
 
 type Result = {
@@ -223,6 +227,7 @@ type ChatMessage = {
   mode: "single" | "compare";
   results: Result[];
   attachments?: Attachment[];
+  createdAt?: number;
   loading?: boolean;
   comparing?: boolean;
   error?: string;
@@ -247,6 +252,11 @@ type PinnedNote = {
   chatId?: string;
   messageId?: string;
   createdAt: number;
+};
+
+type ConversationContextMessage = {
+  role: "user" | "assistant";
+  content: string;
 };
 
 type PinMenu = {
@@ -479,6 +489,161 @@ function normalizeMathMarkdown(content = "") {
 function getMissingSelectedModelIds(message: ChatMessage, selectedModelIds: string[]) {
   const existingModels = new Set(message.results.map((result) => result.model));
   return selectedModelIds.filter((modelId) => !existingModels.has(modelId));
+}
+
+function estimateContextTokens(content: string) {
+  return Math.ceil(content.length / 4);
+}
+
+function truncateForContext(content: string, maxCharacters: number) {
+  if (content.length <= maxCharacters) {
+    return content;
+  }
+
+  return `${content.slice(0, maxCharacters).trim()}\n[truncated for context window]`;
+}
+
+function formatAttachmentForMemory(attachment: Attachment) {
+  if (attachment.kind === "image") {
+    return `Attached image: ${attachment.name} (${formatFileSize(attachment.size)})`;
+  }
+
+  if (attachment.kind === "text" && attachment.text) {
+    return [
+      `Attached file: ${attachment.name}`,
+      "```",
+      truncateForContext(attachment.text.trim(), MEMORY_ATTACHMENT_TEXT_CHARACTERS),
+      "```",
+    ].join("\n");
+  }
+
+  if (attachment.kind === "pdf") {
+    const pageSummary = attachment.pageCount
+      ? `Pages included earlier: ${attachment.includedPages || attachment.pageCount} of ${attachment.pageCount}`
+      : "";
+    const text = attachment.text?.trim();
+
+    return [
+      `Earlier uploaded PDF: ${attachment.name}`,
+      pageSummary,
+      attachment.warning ? `Note: ${attachment.warning}` : "",
+      text
+        ? [
+            "[document excerpt kept for follow-up context]",
+            truncateForContext(text, MEMORY_ATTACHMENT_TEXT_CHARACTERS),
+            "[/document excerpt]",
+          ].join("\n")
+        : "No readable PDF text was extracted.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return "";
+}
+
+function formatUserMessageForMemory(message: ChatMessage) {
+  const sections = [];
+
+  if (message.prompt.trim()) {
+    sections.push(message.prompt.trim());
+  }
+
+  const attachmentContext = (message.attachments || [])
+    .map(formatAttachmentForMemory)
+    .filter(Boolean);
+
+  if (attachmentContext.length > 0) {
+    sections.push(attachmentContext.join("\n\n"));
+  }
+
+  return sections.join("\n\n").trim();
+}
+
+function formatAssistantResponsesForMemory(message: ChatMessage) {
+  const successfulResults = message.results.filter(
+    (result) => result.output && !result.output.startsWith("Error:")
+  );
+
+  if (successfulResults.length === 0) {
+    return "";
+  }
+
+  const preferredResult =
+    successfulResults.find((result) => result.model === message.bestModel) || successfulResults[0];
+
+  if (message.mode === "single") {
+    return truncateForContext(preferredResult.output || "", MEMORY_ASSISTANT_OUTPUT_CHARACTERS);
+  }
+
+  return successfulResults
+    .map((result) =>
+      [
+        `Assistant response from ${getModelName(result.model)}:`,
+        truncateForContext(result.output || "", MEMORY_ASSISTANT_OUTPUT_CHARACTERS),
+      ].join("\n")
+    )
+    .join("\n\n");
+}
+
+function trimConversationContext(context: ConversationContextMessage[]) {
+  const kept: ConversationContextMessage[] = [];
+  let tokenTotal = 0;
+
+  for (let index = context.length - 1; index >= 0; index -= 1) {
+    const message = context[index];
+    const tokens = estimateContextTokens(message.content);
+
+    if (kept.length > 0 && tokenTotal + tokens > MEMORY_MAX_ESTIMATED_TOKENS) {
+      continue;
+    }
+
+    kept.unshift(message);
+    tokenTotal += tokens;
+  }
+
+  const firstUserMessage = context.find((message) => message.role === "user");
+  const alreadyHasFirstUser = firstUserMessage
+    ? kept.some((message) => message === firstUserMessage)
+    : true;
+
+  if (firstUserMessage && !alreadyHasFirstUser && tokenTotal < MEMORY_MAX_ESTIMATED_TOKENS) {
+    kept.unshift({
+      role: "user",
+      content: `Initial context from this chat:\n${truncateForContext(firstUserMessage.content, 1200)}`,
+    });
+  }
+
+  return kept;
+}
+
+function buildConversationContext(chat?: Chat, beforeMessageId?: string) {
+  if (!chat) {
+    return [];
+  }
+
+  const targetIndex = beforeMessageId
+    ? chat.messages.findIndex((message) => message.id === beforeMessageId)
+    : -1;
+  const sourceMessages =
+    targetIndex >= 0 ? chat.messages.slice(0, targetIndex) : chat.messages;
+  const recentMessages = sourceMessages.slice(-MEMORY_MAX_TURNS);
+  const context: ConversationContextMessage[] = [];
+
+  for (const message of recentMessages) {
+    const userContent = formatUserMessageForMemory(message);
+    const assistantContent = formatAssistantResponsesForMemory(message);
+
+    if (userContent) {
+      context.push({ role: "user", content: userContent });
+    }
+
+    if (assistantContent) {
+      context.push({ role: "assistant", content: assistantContent });
+    }
+  }
+
+  return trimConversationContext(context);
 }
 
 function getSavedTheme() {
@@ -1368,6 +1533,8 @@ export default function Home() {
   }
 
   async function compareMoreResponses(chatId: string, message: ChatMessage) {
+    const sourceChat = chats.find((chat) => chat.id === chatId);
+    const conversationContext = buildConversationContext(sourceChat, message.id);
     const missingModels = getMissingSelectedModelIds(message, compareModelIds);
     const unavailableResults = missingModels
       .map((model) => ({ model, message: getModelUnavailableMessage() }))
@@ -1418,6 +1585,7 @@ export default function Home() {
           models: availableModels,
           mode: "compare",
           attachments: message.attachments || [],
+          conversationContext,
           apiKeys: { openrouter: openRouterKey },
         }),
       });
@@ -1473,6 +1641,7 @@ export default function Home() {
     const prompt = input.trim();
     const messageAttachments = attachments.filter((attachment) => attachment.kind !== "text" || attachment.text || attachment.warning);
     const fallbackTitle = prompt || messageAttachments[0]?.name || "New chat";
+    const conversationContext = buildConversationContext(activeChat);
     const unavailableResults = models
       .map((model) => ({ model, message: getModelUnavailableMessage() }))
       .filter((result) => result.message)
@@ -1492,6 +1661,7 @@ export default function Home() {
       mode,
       results: unavailableResults,
       attachments: messageAttachments,
+      createdAt: now,
       loading: availableModels.length > 0,
     };
 
@@ -1539,6 +1709,7 @@ export default function Home() {
           models: availableModels,
           mode,
           attachments: messageAttachments,
+          conversationContext,
           apiKeys: { openrouter: openRouterKey },
         }),
       });
@@ -2190,6 +2361,15 @@ export default function Home() {
               <p className="mt-2 px-3 text-xs text-[var(--app-muted)]">
                 Model usage is billed to your OpenRouter account.
               </p>
+
+              {activeChat && activeChat.messages.length > 0 && (
+                <p
+                  className="mt-1 px-3 text-xs text-[var(--app-muted)]"
+                  title="Follow-up questions include recent messages, selected model responses, and recent file excerpts from this chat only."
+                >
+                  Memory: using recent chat context
+                </p>
+              )}
 
               {(singleModelIsExpensive || selectedExpensiveModels.length > 0) && (
                 <p className="mt-2 flex items-center gap-2 px-3 text-xs text-amber-600 dark:text-amber-300">

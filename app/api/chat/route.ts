@@ -16,10 +16,17 @@ type Attachment = {
   includedPages?: number;
 };
 
+type OpenRouterMessage = {
+  role: "system" | "user" | "assistant";
+  content: string | ReturnType<typeof buildMessageContent>;
+};
+
 const NORMAL_OUTPUT_TOKENS = 400;
 const COMPARE_OUTPUT_TOKENS = 300;
 const LONG_INPUT_OUTPUT_TOKENS = 600;
 const LONG_INPUT_CHARACTER_THRESHOLD = 2500;
+const SYSTEM_PROMPT =
+  "You are a helpful assistant. Use the provided recent conversation context to answer follow-up questions. Keep answers grounded in the current chat and uploaded document context.";
 
 function extractTextFromContent(content: unknown) {
   if (typeof content === "string") {
@@ -170,18 +177,52 @@ function hasLongInput(prompt: string, attachments: Attachment[]) {
   );
 }
 
+function estimateTokens(text: string) {
+  return Math.ceil(text.length / 4);
+}
+
+function getConversationContextMessages(context: unknown) {
+  if (!Array.isArray(context)) {
+    return [];
+  }
+
+  return context
+    .map((message) => {
+      if (!message || typeof message !== "object") {
+        return null;
+      }
+
+      const role = (message as { role?: unknown }).role;
+      const content = extractTextFromContent((message as { content?: unknown }).content);
+
+      if ((role !== "user" && role !== "assistant") || !content) {
+        return null;
+      }
+
+      return { role, content };
+    })
+    .filter((message): message is { role: "user" | "assistant"; content: string } => Boolean(message));
+}
+
 function getMaxOutputTokens({
   prompt,
   attachments,
   models,
   mode,
+  conversationContext,
 }: {
   prompt: string;
   attachments: Attachment[];
   models: string[];
   mode?: string;
+  conversationContext: Array<{ role: "user" | "assistant"; content: string }>;
 }) {
-  if (hasLongInput(prompt, attachments)) {
+  const contextTokens = conversationContext.reduce(
+    (total, message) => total + estimateTokens(message.content),
+    0
+  );
+
+  if (hasLongInput(prompt, attachments) || contextTokens > 2000) {
     return LONG_INPUT_OUTPUT_TOKENS;
   }
 
@@ -213,6 +254,18 @@ function buildMessageContent(prompt: string, attachments: Attachment[]) {
   ];
 }
 
+function buildOpenRouterMessages(
+  prompt: string,
+  attachments: Attachment[],
+  conversationContext: Array<{ role: "user" | "assistant"; content: string }>
+): OpenRouterMessage[] {
+  return [
+    { role: "system", content: SYSTEM_PROMPT },
+    ...conversationContext,
+    { role: "user", content: buildMessageContent(prompt, attachments) },
+  ];
+}
+
 function getRequestOpenRouterKey(apiKeys: unknown) {
   if (!apiKeys || typeof apiKeys !== "object") {
     return "";
@@ -236,7 +289,21 @@ function getOpenRouterKey(apiKeys: unknown) {
   return "";
 }
 
-async function callModel(model: string, prompt: string, attachments: Attachment[], maxTokens: number, apiKey: string) {
+async function callModel({
+  model,
+  prompt,
+  attachments,
+  conversationContext,
+  maxTokens,
+  apiKey,
+}: {
+  model: string;
+  prompt: string;
+  attachments: Attachment[];
+  conversationContext: Array<{ role: "user" | "assistant"; content: string }>;
+  maxTokens: number;
+  apiKey: string;
+}) {
   if (!apiKey) {
     throw new Error("Please connect your OpenRouter API key to use models.");
   }
@@ -251,7 +318,7 @@ async function callModel(model: string, prompt: string, attachments: Attachment[
     },
     body: JSON.stringify({
       model,
-      messages: [{ role: "user", content: buildMessageContent(prompt, attachments) }],
+      messages: buildOpenRouterMessages(prompt, attachments, conversationContext),
       max_tokens: maxTokens,
     }),
   });
@@ -271,6 +338,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { prompt, models, mode } = body;
     const attachments = Array.isArray(body.attachments) ? (body.attachments as Attachment[]) : [];
+    const conversationContext = getConversationContextMessages(body.conversationContext || body.messages);
     const openRouterKey = getOpenRouterKey(body.apiKeys);
 
     if (
@@ -294,12 +362,20 @@ export async function POST(req: NextRequest) {
       attachments,
       models,
       mode,
+      conversationContext,
     });
 
     const results = await Promise.all(
       models.map(async (model: string) => {
         try {
-          const output = await callModel(model, prompt || "", attachments, maxTokens, openRouterKey);
+          const output = await callModel({
+            model,
+            prompt: prompt || "",
+            attachments,
+            conversationContext,
+            maxTokens,
+            apiKey: openRouterKey,
+          });
           return { model, output };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Unknown model error";
