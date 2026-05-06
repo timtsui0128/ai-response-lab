@@ -183,6 +183,7 @@ const AVAILABLE_MODELS: AvailableModel[] = [
 
 const CHATS_STORAGE_KEY = "model-compare-chats";
 const PINS_STORAGE_KEY = "model-compare-pins";
+const GENERATED_NOTES_STORAGE_KEY = "model-compare-generated-notes";
 const THEME_STORAGE_KEY = "model-compare-theme";
 const PIN_SIDEBAR_STORAGE_KEY = "model-compare-pin-sidebar-open";
 const API_KEYS_STORAGE_KEY = "model-compare-api-keys";
@@ -251,6 +252,16 @@ type PinnedNote = {
   prompt: string;
   chatId?: string;
   messageId?: string;
+  createdAt: number;
+};
+
+type GeneratedNote = {
+  id: string;
+  chatId: string;
+  title: string;
+  content: string;
+  sourcePinIds: string[];
+  model: string;
   createdAt: number;
 };
 
@@ -880,6 +891,68 @@ function groupPinsByQuestion(pins: PinnedNote[]) {
   }, {});
 }
 
+function getSavedGeneratedNotes() {
+  if (typeof window === "undefined") {
+    return [];
+  }
+
+  const savedNotes = window.localStorage.getItem(GENERATED_NOTES_STORAGE_KEY);
+
+  if (!savedNotes) {
+    return [];
+  }
+
+  try {
+    return JSON.parse(savedNotes) as GeneratedNote[];
+  } catch {
+    return [];
+  }
+}
+
+function saveGeneratedNotes(notes: GeneratedNote[]) {
+  window.localStorage.setItem(GENERATED_NOTES_STORAGE_KEY, JSON.stringify(notes));
+}
+
+function buildStudyNotesPrompt({
+  pins,
+  chatTitle,
+}: {
+  pins: PinnedNote[];
+  chatTitle: string;
+}) {
+  const pinContext = pins
+    .map((pin, index) =>
+      [
+        `Pin ${index + 1}`,
+        `Source question: ${pin.prompt}`,
+        `Source model: ${getModelName(pin.model)}`,
+        "Pinned snippet:",
+        pin.text,
+      ].join("\n")
+    )
+    .join("\n\n---\n\n");
+
+  return [
+    "Turn the pinned snippets below into clean structured study notes.",
+    "Use concise, high-signal markdown. Preserve any useful formulas as LaTeX math.",
+    "",
+    `Chat title: ${chatTitle || "Untitled chat"}`,
+    "",
+    "Required output sections:",
+    "# Title",
+    "## Key Concepts",
+    "## Explanation",
+    "## Important formulas",
+    "## Step-by-step reasoning",
+    "## Common mistakes",
+    "## Quick review bullets",
+    "## Possible flashcards",
+    "",
+    "Pinned snippets:",
+    pinContext,
+  ].join("\n");
+}
+
 function IconButton({
   children,
   label,
@@ -1049,6 +1122,12 @@ export default function Home() {
   const [activeChatId, setActiveChatId] = useState("");
   const [copiedResponse, setCopiedResponse] = useState("");
   const [pins, setPins] = useState<PinnedNote[]>([]);
+  const [generatedNotes, setGeneratedNotes] = useState<GeneratedNote[]>([]);
+  const [activeGeneratedNote, setActiveGeneratedNote] = useState<GeneratedNote | null>(null);
+  const [generatingNotes, setGeneratingNotes] = useState(false);
+  const [notesError, setNotesError] = useState("");
+  const [copiedNotes, setCopiedNotes] = useState(false);
+  const [savedNotesMessage, setSavedNotesMessage] = useState("");
   const [expandedPinId, setExpandedPinId] = useState("");
   const [reviewPinsOpen, setReviewPinsOpen] = useState(false);
   const [editingChatId, setEditingChatId] = useState("");
@@ -1072,6 +1151,10 @@ export default function Home() {
     [activeChatId, chats]
   );
   const groupedPins = useMemo(() => groupPinsByQuestion(pins), [pins]);
+  const currentChatPins = useMemo(
+    () => pins.filter((pin) => pin.chatId === activeChatId),
+    [activeChatId, pins]
+  );
   const selectedCompareModels = useMemo(
     () =>
       compareModelIds
@@ -1097,6 +1180,7 @@ export default function Home() {
       setChats(savedChats);
       setActiveChatId(savedChats[0]?.id || "");
       setPins(getSavedPins());
+      setGeneratedNotes(getSavedGeneratedNotes());
       const savedOpenRouterKey = getSavedOpenRouterKey();
       setOpenRouterKey(savedOpenRouterKey);
       setOpenRouterKeyDraft("");
@@ -1146,6 +1230,14 @@ export default function Home() {
       const updatedPins = updater(currentPins);
       savePins(updatedPins);
       return updatedPins;
+    });
+  }
+
+  function updateGeneratedNotes(updater: (currentNotes: GeneratedNote[]) => GeneratedNote[]) {
+    setGeneratedNotes((currentNotes) => {
+      const updatedNotes = updater(currentNotes);
+      saveGeneratedNotes(updatedNotes);
+      return updatedNotes;
     });
   }
 
@@ -1439,6 +1531,100 @@ export default function Home() {
 
   function removePin(pinId: string) {
     updatePins((currentPins) => currentPins.filter((pin) => pin.id !== pinId));
+  }
+
+  async function generateNotesFromPins() {
+    const sourcePins = currentChatPins;
+
+    setNotesError("");
+    setSavedNotesMessage("");
+    setCopiedNotes(false);
+
+    if (!canRunModels) {
+      setNotesError("Please connect your OpenRouter API key to use models.");
+      return;
+    }
+
+    if (!activeChat || sourcePins.length === 0 || generatingNotes) {
+      setNotesError("Pin snippets in this chat before generating notes.");
+      return;
+    }
+
+    setGeneratingNotes(true);
+
+    try {
+      const prompt = buildStudyNotesPrompt({
+        pins: sourcePins,
+        chatTitle: activeChat.title,
+      });
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          prompt,
+          models: [selectedModel],
+          mode: "single",
+          apiKeys: { openrouter: openRouterKey },
+        }),
+      });
+      const responseText = await response.text();
+      const data = responseText ? (JSON.parse(responseText) as ChatResponse) : {};
+
+      if (!response.ok) {
+        throw new Error(data.error || `Request failed with status ${response.status}`);
+      }
+
+      const output = data.results?.[0]?.output || data.error || "";
+
+      if (!output || output.startsWith("Error:")) {
+        throw new Error(output.replace(/^Error:\s*/, "") || "Could not generate notes");
+      }
+
+      // TODO: Later, saved generated notes + source pins can become a supervised
+      // dataset for fine-tuning an open-source study-note model.
+      setActiveGeneratedNote({
+        id: createId("note"),
+        chatId: activeChat.id,
+        title: `${activeChat.title || "Study notes"} notes`,
+        content: output,
+        sourcePinIds: sourcePins.map((pin) => pin.id),
+        model: selectedModel,
+        createdAt: Date.now(),
+      });
+    } catch (error) {
+      setNotesError(error instanceof Error ? error.message : "Could not generate notes");
+    } finally {
+      setGeneratingNotes(false);
+    }
+  }
+
+  async function copyGeneratedNotes() {
+    if (!activeGeneratedNote) {
+      return;
+    }
+
+    await navigator.clipboard.writeText(activeGeneratedNote.content);
+    setCopiedNotes(true);
+    window.setTimeout(() => {
+      setCopiedNotes(false);
+    }, 1500);
+  }
+
+  function saveActiveGeneratedNote() {
+    if (!activeGeneratedNote) {
+      return;
+    }
+
+    updateGeneratedNotes((currentNotes) => [
+      activeGeneratedNote,
+      ...currentNotes.filter((note) => note.id !== activeGeneratedNote.id),
+    ]);
+    setSavedNotesMessage("Saved to this browser");
+    window.setTimeout(() => {
+      setSavedNotesMessage("");
+    }, 1800);
   }
 
   function pinSelectedText(pin: Exclude<PinMenu, null>) {
@@ -2570,9 +2756,20 @@ export default function Home() {
               <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] px-4 py-4">
                 <div>
                   <p className="text-sm font-semibold text-[var(--app-text)]">Pinned Notes</p>
-                  <p className="mt-1 text-xs text-[var(--app-muted)]">{pins.length} saved</p>
+                  <p className="mt-1 text-xs text-[var(--app-muted)]">
+                    {currentChatPins.length} in this chat · {pins.length} total
+                  </p>
                 </div>
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={generateNotesFromPins}
+                    disabled={!canRunModels || currentChatPins.length === 0 || generatingNotes}
+                    className="rounded-full border border-blue-400/30 bg-blue-500/10 px-3 py-1.5 text-xs font-semibold text-blue-600 transition hover:bg-blue-500/15 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-200"
+                    title="Generate structured study notes from this chat's pins"
+                  >
+                    {generatingNotes ? "Generating..." : "Generate Notes"}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setReviewPinsOpen(true)}
@@ -2593,13 +2790,19 @@ export default function Home() {
               </div>
 
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-                {pins.length === 0 && (
-                  <p className="rounded-2xl border border-dashed border-[var(--app-border)] p-4 text-sm leading-6 text-[var(--app-muted)]">
-                    Select text in a response, right-click, and save it as a pin.
+                {notesError && (
+                  <p className="rounded-2xl border border-amber-400/20 bg-amber-400/10 p-3 text-xs leading-5 text-amber-700 dark:text-amber-200">
+                    {notesError}
                   </p>
                 )}
 
-                {pins.map((pin) => {
+                {currentChatPins.length === 0 && (
+                  <p className="rounded-2xl border border-dashed border-[var(--app-border)] p-4 text-sm leading-6 text-[var(--app-muted)]">
+                    Select text in a response from this chat, right-click, and save it as a pin.
+                  </p>
+                )}
+
+                {currentChatPins.map((pin) => {
                   const isExpanded = expandedPinId === pin.id;
 
                   return (
@@ -2832,6 +3035,75 @@ export default function Home() {
                 Notifications
               </p>
               <p className="mt-2 text-xs text-[var(--app-muted)]">Coming soon</p>
+            </div>
+          </div>
+        </>
+      )}
+
+      {activeGeneratedNote && (
+        <>
+          <button
+            type="button"
+            className="fixed inset-0 z-[900] bg-black/50 backdrop-blur-sm"
+            aria-label="Close generated notes"
+            onClick={() => setActiveGeneratedNote(null)}
+          />
+          <div
+            className="fixed left-1/2 top-8 z-[1000] flex max-h-[calc(100vh-4rem)] w-[min(calc(100vw-2rem),58rem)] -translate-x-1/2 flex-col overflow-hidden rounded-[1.6rem] border border-[var(--app-border)] bg-[var(--app-panel)] shadow-2xl shadow-black/25 dark:shadow-black/60"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Generated study notes"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex shrink-0 items-start justify-between gap-4 border-b border-[var(--app-border)] px-5 py-4">
+              <div className="min-w-0">
+                <p className="text-xs font-medium uppercase tracking-[0.16em] text-[var(--app-muted)]">
+                  Generated Notes
+                </p>
+                <h2 className="mt-1 truncate text-xl font-semibold tracking-tight text-[var(--app-text)]">
+                  {activeGeneratedNote.title}
+                </h2>
+                <p className="mt-1 text-xs text-[var(--app-muted)]">
+                  From {activeGeneratedNote.sourcePinIds.length} pins · {getModelName(activeGeneratedNote.model)} · {generatedNotes.length} saved
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveGeneratedNote(null)}
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[var(--app-muted)] transition hover:bg-[var(--app-soft-hover)] hover:text-[var(--app-text)]"
+                title="Close notes"
+                aria-label="Close notes"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+              <div className="mx-auto max-w-3xl rounded-2xl border border-[var(--app-border)] bg-[var(--app-soft)] px-5 py-4">
+                <ModelResponse content={activeGeneratedNote.content} spacious />
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--app-border)] px-5 py-4">
+              <p className="text-xs text-[var(--app-muted)]">
+                {savedNotesMessage || "Saved notes persist locally in this browser."}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={copyGeneratedNotes}
+                  className="rounded-full border border-[var(--app-border)] bg-[var(--app-soft)] px-4 py-2 text-xs font-medium text-[var(--app-muted)] transition hover:bg-[var(--app-soft-hover)] hover:text-[var(--app-text)]"
+                >
+                  {copiedNotes ? "Copied" : "Copy Notes"}
+                </button>
+                <button
+                  type="button"
+                  onClick={saveActiveGeneratedNote}
+                  className="rounded-full bg-blue-500 px-4 py-2 text-xs font-semibold text-white transition hover:bg-blue-400"
+                >
+                  Save Notes
+                </button>
+              </div>
             </div>
           </div>
         </>
