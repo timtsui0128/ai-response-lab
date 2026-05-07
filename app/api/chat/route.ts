@@ -21,9 +21,24 @@ type OpenRouterMessage = {
   content: string | ReturnType<typeof buildMessageContent>;
 };
 
+type StudyNoteJson = {
+  title: string;
+  keyConcepts: string[];
+  explanation: string[];
+  formulas: string[];
+  steps: string[];
+  commonMistakes: string[];
+  quickReview: string[];
+  flashcards: Array<{
+    question: string;
+    answer: string;
+  }>;
+};
+
 const NORMAL_OUTPUT_TOKENS = 400;
 const COMPARE_OUTPUT_TOKENS = 300;
 const LONG_INPUT_OUTPUT_TOKENS = 600;
+const STUDY_NOTES_OUTPUT_TOKENS = 1200;
 const LONG_INPUT_CHARACTER_THRESHOLD = 2500;
 const SYSTEM_PROMPT =
   "You are a helpful assistant. Use the provided recent conversation context to answer follow-up questions. Keep answers grounded in the current chat and uploaded document context.";
@@ -118,6 +133,114 @@ function getOpenRouterErrorMessage(status: number, statusText: string, errorText
   return `OpenRouter API error: ${status} ${statusText} - ${errorText}`;
 }
 
+function asStringArray(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter(Boolean);
+}
+
+function asFlashcards(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .map((item) => {
+      if (!item || typeof item !== "object") {
+        return null;
+      }
+
+      const question = (item as { question?: unknown }).question;
+      const answer = (item as { answer?: unknown }).answer;
+
+      if (typeof question !== "string" || typeof answer !== "string") {
+        return null;
+      }
+
+      return {
+        question: question.trim(),
+        answer: answer.trim(),
+      };
+    })
+    .filter(
+      (item): item is { question: string; answer: string } =>
+        Boolean(item?.question && item.answer)
+    );
+}
+
+function normalizeStudyNoteJson(value: unknown): StudyNoteJson | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const note = value as {
+    title?: unknown;
+    keyConcepts?: unknown;
+    explanation?: unknown;
+    formulas?: unknown;
+    steps?: unknown;
+    commonMistakes?: unknown;
+    quickReview?: unknown;
+    quickReviewBullets?: unknown;
+    flashcards?: unknown;
+  };
+  const title = typeof note.title === "string" ? note.title.trim() : "";
+  const normalizedNote = {
+    title,
+    keyConcepts: asStringArray(note.keyConcepts),
+    explanation: asStringArray(note.explanation),
+    formulas: asStringArray(note.formulas),
+    steps: asStringArray(note.steps),
+    commonMistakes: asStringArray(note.commonMistakes),
+    quickReview: asStringArray(note.quickReview || note.quickReviewBullets),
+    flashcards: asFlashcards(note.flashcards),
+  };
+
+  if (
+    !normalizedNote.title ||
+    [
+      normalizedNote.keyConcepts,
+      normalizedNote.explanation,
+      normalizedNote.formulas,
+      normalizedNote.steps,
+      normalizedNote.commonMistakes,
+      normalizedNote.quickReview,
+      normalizedNote.flashcards,
+    ].every((section) => section.length === 0)
+  ) {
+    return null;
+  }
+
+  return normalizedNote;
+}
+
+function parseStudyNoteJson(output: string) {
+  const trimmedOutput = output.trim().replace(/^```(?:json)?/i, "").replace(/```$/i, "").trim();
+  const candidates = [
+    trimmedOutput,
+    trimmedOutput.slice(trimmedOutput.indexOf("{"), trimmedOutput.lastIndexOf("}") + 1),
+  ].filter((candidate) => candidate.startsWith("{") && candidate.endsWith("}"));
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      const normalizedNote = normalizeStudyNoteJson(parsed);
+
+      if (normalizedNote) {
+        return normalizedNote;
+      }
+    } catch {
+      // Try the next candidate. Some models add prose despite the JSON-only prompt.
+    }
+  }
+
+  return null;
+}
+
 function buildPromptWithAttachments(prompt: string, attachments: Attachment[]) {
   const textAttachments = attachments.filter((attachment) => attachment.kind === "text" && attachment.text);
   const pdfAttachments = attachments.filter((attachment) => attachment.kind === "pdf");
@@ -210,13 +333,19 @@ function getMaxOutputTokens({
   models,
   mode,
   conversationContext,
+  responseFormat,
 }: {
   prompt: string;
   attachments: Attachment[];
   models: string[];
   mode?: string;
   conversationContext: Array<{ role: "user" | "assistant"; content: string }>;
+  responseFormat?: string;
 }) {
+  if (responseFormat === "study_notes_json") {
+    return STUDY_NOTES_OUTPUT_TOKENS;
+  }
+
   const contextTokens = conversationContext.reduce(
     (total, message) => total + estimateTokens(message.content),
     0
@@ -296,6 +425,7 @@ async function callModel({
   conversationContext,
   maxTokens,
   apiKey,
+  responseFormat,
 }: {
   model: string;
   prompt: string;
@@ -303,6 +433,7 @@ async function callModel({
   conversationContext: Array<{ role: "user" | "assistant"; content: string }>;
   maxTokens: number;
   apiKey: string;
+  responseFormat?: string;
 }) {
   if (!apiKey) {
     throw new Error("Please connect your OpenRouter API key to use models.");
@@ -320,6 +451,9 @@ async function callModel({
       model,
       messages: buildOpenRouterMessages(prompt, attachments, conversationContext),
       max_tokens: maxTokens,
+      ...(responseFormat === "study_notes_json"
+        ? { response_format: { type: "json_object" } }
+        : {}),
     }),
   });
 
@@ -339,6 +473,7 @@ export async function POST(req: NextRequest) {
     const { prompt, models, mode } = body;
     const attachments = Array.isArray(body.attachments) ? (body.attachments as Attachment[]) : [];
     const conversationContext = getConversationContextMessages(body.conversationContext || body.messages);
+    const responseFormat = body.responseFormat === "study_notes_json" ? "study_notes_json" : undefined;
     const openRouterKey = getOpenRouterKey(body.apiKeys);
 
     if (
@@ -363,6 +498,7 @@ export async function POST(req: NextRequest) {
       models,
       mode,
       conversationContext,
+      responseFormat,
     });
 
     const results = await Promise.all(
@@ -375,7 +511,35 @@ export async function POST(req: NextRequest) {
             conversationContext,
             maxTokens,
             apiKey: openRouterKey,
+            responseFormat,
           });
+
+          if (responseFormat === "study_notes_json") {
+            let note = parseStudyNoteJson(output);
+
+            if (!note) {
+              const retryOutput = await callModel({
+                model,
+                prompt: `${prompt || ""}\n\nThe previous response was not valid JSON. Return ONLY a valid JSON object matching the requested schema. No markdown, no code fences, no prose outside JSON.`,
+                attachments,
+                conversationContext,
+                maxTokens,
+                apiKey: openRouterKey,
+                responseFormat,
+              });
+              note = parseStudyNoteJson(retryOutput);
+            }
+
+            if (!note) {
+              return {
+                model,
+                output: "Error: The model did not return valid structured notes JSON. Try generating again or use a different model.",
+              };
+            }
+
+            return { model, output: JSON.stringify(note), note };
+          }
+
           return { model, output };
         } catch (error) {
           const message = error instanceof Error ? error.message : "Unknown model error";

@@ -202,6 +202,21 @@ let pdfWorkerConfigured = false;
 type Result = {
   model: string;
   output?: string;
+  note?: StudyNote;
+};
+
+type StudyNote = {
+  title: string;
+  keyConcepts: string[];
+  explanation: string[];
+  formulas: string[];
+  steps: string[];
+  commonMistakes: string[];
+  quickReview: string[];
+  flashcards: Array<{
+    question: string;
+    answer: string;
+  }>;
 };
 
 type Attachment = {
@@ -259,7 +274,8 @@ type GeneratedNote = {
   id: string;
   chatId: string;
   title: string;
-  content: string;
+  note: StudyNote;
+  content?: string;
   sourcePinIds: string[];
   model: string;
   createdAt: number;
@@ -903,7 +919,13 @@ function getSavedGeneratedNotes() {
   }
 
   try {
-    return JSON.parse(savedNotes) as GeneratedNote[];
+    const parsedNotes = JSON.parse(savedNotes) as Array<GeneratedNote & { content?: string }>;
+    return parsedNotes
+      .map((note) => ({
+        ...note,
+        note: note.note || convertLegacyMarkdownNote(note.content || note.title),
+      }))
+      .filter((note) => note.note);
   } catch {
     return [];
   }
@@ -911,6 +933,49 @@ function getSavedGeneratedNotes() {
 
 function saveGeneratedNotes(notes: GeneratedNote[]) {
   window.localStorage.setItem(GENERATED_NOTES_STORAGE_KEY, JSON.stringify(notes));
+}
+
+function sectionToText(title: string, items: string[]) {
+  if (items.length === 0) {
+    return "";
+  }
+
+  return [`## ${title}`, ...items.map((item) => `- ${item}`)].join("\n");
+}
+
+function studyNoteToClipboardText(note: StudyNote) {
+  return [
+    `# ${note.title}`,
+    sectionToText("Key Concepts", note.keyConcepts),
+    sectionToText("Explanation", note.explanation),
+    sectionToText("Important Formulas", note.formulas.map((formula) => `$$${formula}$$`)),
+    sectionToText("Step-by-step Reasoning", note.steps),
+    sectionToText("Common Mistakes", note.commonMistakes),
+    sectionToText("Quick Review", note.quickReview),
+    note.flashcards.length > 0
+      ? [
+          "## Possible Flashcards",
+          ...note.flashcards.map(
+            (card, index) => `${index + 1}. Q: ${card.question}\n   A: ${card.answer}`
+          ),
+        ].join("\n")
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function convertLegacyMarkdownNote(content: string): StudyNote {
+  return {
+    title: "Saved study notes",
+    keyConcepts: [],
+    explanation: [content],
+    formulas: [],
+    steps: [],
+    commonMistakes: [],
+    quickReview: [],
+    flashcards: [],
+  };
 }
 
 function buildStudyNotesPrompt({
@@ -934,19 +999,22 @@ function buildStudyNotesPrompt({
 
   return [
     "Turn the pinned snippets below into clean structured study notes.",
-    "Use concise, high-signal markdown. Preserve any useful formulas as LaTeX math.",
+    "Return ONLY one valid JSON object. Do not include markdown, code fences, comments, or prose outside JSON.",
+    "All values must be strings or arrays exactly matching this schema:",
+    "{",
+    '  "title": "short study-note title",',
+    '  "keyConcepts": ["concept", "concept"],',
+    '  "explanation": ["paragraph", "paragraph"],',
+    '  "formulas": ["\\\\int x^n dx = \\\\frac{x^{n+1}}{n+1} + C"],',
+    '  "steps": ["step", "step"],',
+    '  "commonMistakes": ["mistake", "mistake"],',
+    '  "quickReview": ["bullet", "bullet"],',
+    '  "flashcards": [{"question": "question", "answer": "answer"}]',
+    "}",
+    "Formula strings must contain LaTeX only, without $ delimiters.",
+    "If a section has no useful content, return an empty array for that section.",
     "",
     `Chat title: ${chatTitle || "Untitled chat"}`,
-    "",
-    "Required output sections:",
-    "# Title",
-    "## Key Concepts",
-    "## Explanation",
-    "## Important formulas",
-    "## Step-by-step reasoning",
-    "## Common mistakes",
-    "## Quick review bullets",
-    "## Possible flashcards",
     "",
     "Pinned snippets:",
     pinContext,
@@ -1048,6 +1116,126 @@ function ModelResponse({
       >
         {normalizeMathMarkdown(content)}
       </ReactMarkdown>
+    </div>
+  );
+}
+
+function NoteSection({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="rounded-2xl border border-[var(--app-border)] bg-[var(--app-panel)] p-4 shadow-sm">
+      <h3 className="text-xs font-semibold uppercase tracking-[0.16em] text-[var(--app-muted)]">
+        {title}
+      </h3>
+      <div className="mt-3 text-sm leading-6 text-[var(--app-text)]">{children}</div>
+    </section>
+  );
+}
+
+function TextList({ items }: { items: string[] }) {
+  if (items.length === 0) {
+    return <p className="text-[var(--app-muted)]">No items generated for this section.</p>;
+  }
+
+  return (
+    <ul className="space-y-2">
+      {items.map((item, index) => (
+        <li key={`${index}-${item.slice(0, 24)}`} className="flex gap-2">
+          <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-400" />
+          <span className="whitespace-pre-wrap">{item}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function FormulaList({ formulas }: { formulas: string[] }) {
+  if (formulas.length === 0) {
+    return <p className="text-[var(--app-muted)]">No formulas generated.</p>;
+  }
+
+  return (
+    <div className="space-y-3">
+      {formulas.map((formula, index) => (
+        <div
+          key={`${index}-${formula.slice(0, 24)}`}
+          className="overflow-x-auto rounded-xl border border-[var(--app-border)] bg-[var(--app-soft)] px-4 py-3"
+        >
+          <ModelResponse content={`$$\n${formula}\n$$`} compact />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function FlashcardGrid({ flashcards }: { flashcards: StudyNote["flashcards"] }) {
+  if (flashcards.length === 0) {
+    return <p className="text-[var(--app-muted)]">No flashcards generated.</p>;
+  }
+
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      {flashcards.map((card, index) => (
+        <article
+          key={`${index}-${card.question.slice(0, 24)}`}
+          className="rounded-xl border border-[var(--app-border)] bg-[var(--app-soft)] p-3"
+        >
+          <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[var(--app-muted)]">
+            Card {index + 1}
+          </p>
+          <p className="mt-2 font-medium text-[var(--app-text)]">{card.question}</p>
+          <p className="mt-2 text-[var(--app-muted)]">{card.answer}</p>
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function StudyNoteRenderer({ note }: { note: StudyNote }) {
+  return (
+    <div className="mx-auto max-w-4xl space-y-4">
+      <div className="rounded-3xl border border-[var(--app-border)] bg-[var(--app-panel)] p-5 shadow-sm">
+        <p className="text-xs font-medium uppercase tracking-[0.16em] text-[var(--app-muted)]">
+          Study Notes
+        </p>
+        <h1 className="mt-2 text-3xl font-semibold tracking-tight text-[var(--app-text)]">
+          {note.title}
+        </h1>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <NoteSection title="Key Concepts">
+          <TextList items={note.keyConcepts} />
+        </NoteSection>
+        <NoteSection title="Quick Review">
+          <TextList items={note.quickReview} />
+        </NoteSection>
+      </div>
+
+      <NoteSection title="Explanation">
+        <TextList items={note.explanation} />
+      </NoteSection>
+
+      <NoteSection title="Important Formulas">
+        <FormulaList formulas={note.formulas} />
+      </NoteSection>
+
+      <NoteSection title="Step-by-step Reasoning">
+        <TextList items={note.steps} />
+      </NoteSection>
+
+      <NoteSection title="Common Mistakes">
+        <TextList items={note.commonMistakes} />
+      </NoteSection>
+
+      <NoteSection title="Possible Flashcards">
+        <FlashcardGrid flashcards={note.flashcards} />
+      </NoteSection>
     </div>
   );
 }
@@ -1566,6 +1754,7 @@ export default function Home() {
           prompt,
           models: [selectedModel],
           mode: "single",
+          responseFormat: "study_notes_json",
           apiKeys: { openrouter: openRouterKey },
         }),
       });
@@ -1576,9 +1765,10 @@ export default function Home() {
         throw new Error(data.error || `Request failed with status ${response.status}`);
       }
 
-      const output = data.results?.[0]?.output || data.error || "";
+      const result = data.results?.[0];
+      const output = result?.output || data.error || "";
 
-      if (!output || output.startsWith("Error:")) {
+      if (!result?.note || !output || output.startsWith("Error:")) {
         throw new Error(output.replace(/^Error:\s*/, "") || "Could not generate notes");
       }
 
@@ -1587,8 +1777,8 @@ export default function Home() {
       setActiveGeneratedNote({
         id: createId("note"),
         chatId: activeChat.id,
-        title: `${activeChat.title || "Study notes"} notes`,
-        content: output,
+        title: result.note.title || `${activeChat.title || "Study notes"} notes`,
+        note: result.note,
         sourcePinIds: sourcePins.map((pin) => pin.id),
         model: selectedModel,
         createdAt: Date.now(),
@@ -1605,7 +1795,7 @@ export default function Home() {
       return;
     }
 
-    await navigator.clipboard.writeText(activeGeneratedNote.content);
+    await navigator.clipboard.writeText(studyNoteToClipboardText(activeGeneratedNote.note));
     setCopiedNotes(true);
     window.setTimeout(() => {
       setCopiedNotes(false);
@@ -3079,8 +3269,8 @@ export default function Home() {
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-              <div className="mx-auto max-w-3xl rounded-2xl border border-[var(--app-border)] bg-[var(--app-soft)] px-5 py-4">
-                <ModelResponse content={activeGeneratedNote.content} spacious />
+              <div className="rounded-[1.4rem] bg-[var(--app-soft)] px-3 py-4 sm:px-5">
+                <StudyNoteRenderer note={activeGeneratedNote.note} />
               </div>
             </div>
 
