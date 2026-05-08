@@ -14,6 +14,8 @@ type Attachment = {
   warning?: string;
   pageCount?: number;
   includedPages?: number;
+  source?: "upload" | "folder-context";
+  fileId?: string;
 };
 
 type OpenRouterMessage = {
@@ -242,9 +244,33 @@ function parseStudyNoteJson(output: string) {
 }
 
 function buildPromptWithAttachments(prompt: string, attachments: Attachment[]) {
-  const textAttachments = attachments.filter((attachment) => attachment.kind === "text" && attachment.text);
-  const pdfAttachments = attachments.filter((attachment) => attachment.kind === "pdf");
+  const contextAttachments = attachments.filter(
+    (attachment) => attachment.source === "folder-context" && attachment.text
+  );
+  const textAttachments = attachments.filter(
+    (attachment) => attachment.source !== "folder-context" && attachment.kind === "text" && attachment.text
+  );
+  const pdfAttachments = attachments.filter(
+    (attachment) => attachment.source !== "folder-context" && attachment.kind === "pdf"
+  );
   const documentSections: string[] = [];
+
+  if (contextAttachments.length > 0) {
+    documentSections.push(
+      [
+        "Relevant files:",
+        ...contextAttachments.map((attachment) =>
+          [
+            `[File: ${attachment.name || "untitled"}]`,
+            attachment.warning ? `Note: ${attachment.warning}` : "",
+            attachment.text?.trim() || "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        ),
+      ].join("\n\n")
+    );
+  }
 
   for (const attachment of textAttachments) {
     documentSections.push(

@@ -182,6 +182,9 @@ const AVAILABLE_MODELS: AvailableModel[] = [
 ];
 
 const CHATS_STORAGE_KEY = "model-compare-chats";
+const FOLDERS_STORAGE_KEY = "model-compare-folders";
+const FILES_STORAGE_KEY = "model-compare-files";
+const ACTIVE_FOLDER_STORAGE_KEY = "model-compare-active-folder";
 const PINS_STORAGE_KEY = "model-compare-pins";
 const GENERATED_NOTES_STORAGE_KEY = "model-compare-generated-notes";
 const THEME_STORAGE_KEY = "model-compare-theme";
@@ -197,6 +200,8 @@ const MEMORY_MAX_TURNS = 10;
 const MEMORY_MAX_ESTIMATED_TOKENS = 5500;
 const MEMORY_ATTACHMENT_TEXT_CHARACTERS = 5000;
 const MEMORY_ASSISTANT_OUTPUT_CHARACTERS = 3500;
+const DEFAULT_FOLDER_NAME = "General";
+const FILE_CONTEXT_MAX_CHARACTERS = 18000;
 let pdfWorkerConfigured = false;
 
 type Result = {
@@ -230,6 +235,8 @@ type Attachment = {
   warning?: string;
   pageCount?: number;
   includedPages?: number;
+  source?: "upload" | "folder-context";
+  fileId?: string;
 };
 
 type ChatResponse = {
@@ -252,10 +259,35 @@ type ChatMessage = {
 
 type Chat = {
   id: string;
+  folderId: string;
   title: string;
   renamed?: boolean;
   messages: ChatMessage[];
+  createdAt?: number;
   updatedAt: number;
+};
+
+type WorkspaceFolder = {
+  id: string;
+  name: string;
+  parentId: string | null;
+  createdAt: number;
+};
+
+type LibraryFile = {
+  id: string;
+  folderId: string;
+  name: string;
+  type: string;
+  kind: "image" | "text" | "pdf";
+  size: number;
+  extractedText?: string;
+  dataUrl?: string;
+  warning?: string;
+  pageCount?: number;
+  includedPages?: number;
+  includedInContext: boolean;
+  createdAt: number;
 };
 
 type ThemeMode = "light" | "dark" | "system";
@@ -305,6 +337,15 @@ type PinWarning = {
 
 function createId(prefix: string) {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function createDefaultFolder(): WorkspaceFolder {
+  return {
+    id: "folder-general",
+    name: DEFAULT_FOLDER_NAME,
+    parentId: null,
+    createdAt: Date.now(),
+  };
 }
 
 function getModelConfig(modelId: string) {
@@ -673,6 +714,24 @@ function buildConversationContext(chat?: Chat, beforeMessageId?: string) {
   return trimConversationContext(context);
 }
 
+function parseSavedJson<T>(storageKey: string, fallback: T): T {
+  if (typeof window === "undefined") {
+    return fallback;
+  }
+
+  const savedValue = window.localStorage.getItem(storageKey);
+
+  if (!savedValue) {
+    return fallback;
+  }
+
+  try {
+    return JSON.parse(savedValue) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 function getSavedTheme() {
   if (typeof window === "undefined") {
     return "dark";
@@ -703,22 +762,44 @@ function getSavedOpenRouterKey() {
   }
 }
 
-function getSavedChats() {
+function getSavedFolders() {
   if (typeof window === "undefined") {
-    return [];
+    return [createDefaultFolder()];
   }
 
-  const savedChats = window.localStorage.getItem(CHATS_STORAGE_KEY);
+  const savedFolders = parseSavedJson<WorkspaceFolder[]>(FOLDERS_STORAGE_KEY, []);
+  const folders = savedFolders.length > 0 ? savedFolders : [createDefaultFolder()];
 
-  if (!savedChats) {
-    return [];
+  if (!folders.some((folder) => folder.id === "folder-general")) {
+    return [createDefaultFolder(), ...folders];
   }
 
-  try {
-    return JSON.parse(savedChats) as Chat[];
-  } catch {
-    return [];
+  return folders;
+}
+
+function getSavedFiles() {
+  return parseSavedJson<LibraryFile[]>(FILES_STORAGE_KEY, []);
+}
+
+function getSavedActiveFolderId(folders: WorkspaceFolder[]) {
+  if (typeof window === "undefined") {
+    return folders[0]?.id || "folder-general";
   }
+
+  const savedFolderId = window.localStorage.getItem(ACTIVE_FOLDER_STORAGE_KEY);
+  return folders.some((folder) => folder.id === savedFolderId)
+    ? savedFolderId || folders[0]?.id || "folder-general"
+    : folders[0]?.id || "folder-general";
+}
+
+function getSavedChats(defaultFolderId = "folder-general") {
+  const savedChats = parseSavedJson<Chat[]>(CHATS_STORAGE_KEY, []);
+
+  return savedChats.map((chat) => ({
+    ...chat,
+    folderId: chat.folderId || defaultFolderId,
+    createdAt: chat.createdAt || chat.updatedAt || Date.now(),
+  }));
 }
 
 function getSavedPins() {
@@ -754,6 +835,18 @@ function getSavedPinSidebarOpen() {
 
 function saveChats(chats: Chat[]) {
   window.localStorage.setItem(CHATS_STORAGE_KEY, JSON.stringify(chats));
+}
+
+function saveFolders(folders: WorkspaceFolder[]) {
+  window.localStorage.setItem(FOLDERS_STORAGE_KEY, JSON.stringify(folders));
+}
+
+function saveFiles(files: LibraryFile[]) {
+  window.localStorage.setItem(FILES_STORAGE_KEY, JSON.stringify(files));
+}
+
+function saveActiveFolderId(folderId: string) {
+  window.localStorage.setItem(ACTIVE_FOLDER_STORAGE_KEY, folderId);
 }
 
 function savePins(pins: PinnedNote[]) {
@@ -1240,6 +1333,79 @@ function StudyNoteRenderer({ note }: { note: StudyNote }) {
   );
 }
 
+function LibraryFileCard({
+  file,
+  folders,
+  onToggle,
+  onMove,
+  onDelete,
+}: {
+  file: LibraryFile;
+  folders: WorkspaceFolder[];
+  onToggle: () => void;
+  onMove: (folderId: string) => void;
+  onDelete: () => void;
+}) {
+  return (
+    <article className="rounded-2xl border border-[var(--app-border)] bg-[var(--app-panel)] p-3 shadow-sm">
+      <div className="flex items-start gap-3">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--app-soft)] text-[var(--app-muted)]">
+          {file.kind === "pdf" && file.warning ? (
+            <AlertTriangle className="h-4 w-4" />
+          ) : (
+            <FileText className="h-4 w-4" />
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium text-[var(--app-text)]">{file.name}</p>
+          <p className="mt-1 text-xs leading-5 text-[var(--app-muted)]">
+            {file.kind.toUpperCase()} · {formatFileSize(file.size)} · {new Date(file.createdAt).toLocaleDateString()}
+          </p>
+          {file.warning && (
+            <p className="mt-1 line-clamp-2 text-xs text-amber-600 dark:text-amber-300">
+              {file.warning}
+            </p>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={onToggle}
+          disabled={!file.extractedText}
+          className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
+            file.includedInContext
+              ? "bg-emerald-400/15 text-emerald-700 dark:text-emerald-300"
+              : "bg-[var(--app-soft)] text-[var(--app-muted)] hover:bg-[var(--app-soft-hover)]"
+          } disabled:cursor-not-allowed disabled:opacity-50`}
+        >
+          {!file.extractedText ? "No text" : file.includedInContext ? "Context on" : "Context off"}
+        </button>
+        <select
+          value={file.folderId}
+          onChange={(event) => onMove(event.target.value)}
+          className="rounded-full border border-[var(--app-border)] bg-[var(--app-soft)] px-2.5 py-1 text-xs text-[var(--app-muted)] outline-none"
+          aria-label={`Move ${file.name} to folder`}
+        >
+          {folders.map((folder) => (
+            <option key={folder.id} value={folder.id}>
+              {folder.name}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          onClick={onDelete}
+          className="rounded-full px-2.5 py-1 text-xs font-medium text-red-500 transition hover:bg-red-500/10"
+        >
+          Delete
+        </button>
+      </div>
+    </article>
+  );
+}
+
 function AttachmentPreview({
   attachment,
   onRemove,
@@ -1306,6 +1472,13 @@ export default function Home() {
   const [apiTestResult, setApiTestResult] = useState("");
   const [testingApiKey, setTestingApiKey] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>("system");
+  const [folders, setFolders] = useState<WorkspaceFolder[]>([]);
+  const [files, setFiles] = useState<LibraryFile[]>([]);
+  const [activeFolderId, setActiveFolderId] = useState("folder-general");
+  const [editingFolderId, setEditingFolderId] = useState("");
+  const [editingFolderName, setEditingFolderName] = useState("");
+  const [filesPanelOpen, setFilesPanelOpen] = useState(false);
+  const [fileContextWarning, setFileContextWarning] = useState("");
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeChatId, setActiveChatId] = useState("");
   const [copiedResponse, setCopiedResponse] = useState("");
@@ -1331,12 +1504,29 @@ export default function Home() {
   const [pinMenu, setPinMenu] = useState<PinMenu>(null);
   const [pinWarning, setPinWarning] = useState<PinWarning>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const libraryFileInputRef = useRef<HTMLInputElement>(null);
   const messageScrollRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(false);
 
   const activeChat = useMemo(
     () => chats.find((chat) => chat.id === activeChatId),
     [activeChatId, chats]
+  );
+  const activeFolder = useMemo(
+    () => folders.find((folder) => folder.id === (activeChat?.folderId || activeFolderId)) || folders[0],
+    [activeChat?.folderId, activeFolderId, folders]
+  );
+  const activeFolderChats = useMemo(
+    () => chats.filter((chat) => chat.folderId === activeFolderId),
+    [activeFolderId, chats]
+  );
+  const activeFolderFiles = useMemo(
+    () => files.filter((file) => file.folderId === (activeChat?.folderId || activeFolderId)),
+    [activeChat?.folderId, activeFolderId, files]
+  );
+  const activeContextFiles = useMemo(
+    () => activeFolderFiles.filter((file) => file.includedInContext && file.extractedText),
+    [activeFolderFiles]
   );
   const groupedPins = useMemo(() => groupPinsByQuestion(pins), [pins]);
   const currentChatPins = useMemo(
@@ -1364,9 +1554,21 @@ export default function Home() {
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
-      const savedChats = getSavedChats();
+      const savedFolders = getSavedFolders();
+      const savedFolderId = getSavedActiveFolderId(savedFolders);
+      const savedChats = getSavedChats(savedFolders[0]?.id || "folder-general");
+      const nextActiveFolderId =
+        savedChats[0]?.folderId && savedFolders.some((folder) => folder.id === savedChats[0].folderId)
+          ? savedChats[0].folderId
+          : savedFolderId;
+      setFolders(savedFolders);
+      setFiles(getSavedFiles());
+      setActiveFolderId(nextActiveFolderId);
+      saveFolders(savedFolders);
+      saveChats(savedChats);
+      saveActiveFolderId(nextActiveFolderId);
       setChats(savedChats);
-      setActiveChatId(savedChats[0]?.id || "");
+      setActiveChatId(savedChats.find((chat) => chat.folderId === nextActiveFolderId)?.id || "");
       setPins(getSavedPins());
       setGeneratedNotes(getSavedGeneratedNotes());
       const savedOpenRouterKey = getSavedOpenRouterKey();
@@ -1410,6 +1612,22 @@ export default function Home() {
       const updatedChats = updater(currentChats);
       saveChats(updatedChats);
       return updatedChats;
+    });
+  }
+
+  function updateFolders(updater: (currentFolders: WorkspaceFolder[]) => WorkspaceFolder[]) {
+    setFolders((currentFolders) => {
+      const updatedFolders = updater(currentFolders);
+      saveFolders(updatedFolders);
+      return updatedFolders;
+    });
+  }
+
+  function updateFiles(updater: (currentFiles: LibraryFile[]) => LibraryFile[]) {
+    setFiles((currentFiles) => {
+      const updatedFiles = updater(currentFiles);
+      saveFiles(updatedFiles);
+      return updatedFiles;
     });
   }
 
@@ -1513,74 +1731,104 @@ export default function Home() {
   async function addFiles(files: FileList | File[]) {
     const fileList = Array.from(files);
     const nextAttachments = await Promise.all(
-      fileList.map(async (file) => {
-        const lowerName = file.name.toLowerCase();
-
-        if (IMAGE_TYPES.includes(file.type)) {
-          return {
-            id: createId("attachment"),
-            kind: "image" as const,
-            name: file.name,
-            type: file.type,
-            size: file.size,
-            dataUrl: await readFileAsDataUrl(file),
-          };
-        }
-
-        if (isTextFile(file)) {
-          return {
-            id: createId("attachment"),
-            kind: "text" as const,
-            name: file.name,
-            type: file.type || "text/plain",
-            size: file.size,
-            text: await readFileAsText(file),
-          };
-        }
-
-        if (file.type === "application/pdf" || lowerName.endsWith(".pdf")) {
-          try {
-            const pdf = await readPdfAsText(file);
-
-            return {
-              id: createId("attachment"),
-              kind: "pdf" as const,
-              name: file.name,
-              type: file.type || "application/pdf",
-              size: file.size,
-              text: pdf.text,
-              warning: pdf.warning,
-              pageCount: pdf.pageCount,
-              includedPages: pdf.includedPages,
-            };
-          } catch (error) {
-            const message = error instanceof Error ? error.message : "Could not read this PDF";
-
-            return {
-              id: createId("attachment"),
-              kind: "pdf" as const,
-              name: file.name,
-              type: file.type || "application/pdf",
-              size: file.size,
-              text: "",
-              warning: `Could not extract PDF text: ${message}`,
-            };
-          }
-        }
-
-        return {
-          id: createId("attachment"),
-          kind: "text" as const,
-          name: file.name,
-          type: file.type || "application/octet-stream",
-          size: file.size,
-          text: "",
-          warning: "Unsupported file type",
-        };
-      })
+      fileList.map((file) => parseFileAsAttachment(file))
     );
 
     setAttachments((currentAttachments) => [...currentAttachments, ...nextAttachments]);
+  }
+
+  async function parseFileAsAttachment(file: File): Promise<Attachment> {
+    const lowerName = file.name.toLowerCase();
+
+    if (IMAGE_TYPES.includes(file.type)) {
+      return {
+        id: createId("attachment"),
+        kind: "image",
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        dataUrl: await readFileAsDataUrl(file),
+      };
+    }
+
+    if (isTextFile(file)) {
+      return {
+        id: createId("attachment"),
+        kind: "text",
+        name: file.name,
+        type: file.type || "text/plain",
+        size: file.size,
+        text: await readFileAsText(file),
+      };
+    }
+
+    if (file.type === "application/pdf" || lowerName.endsWith(".pdf")) {
+      try {
+        const pdf = await readPdfAsText(file);
+
+        return {
+          id: createId("attachment"),
+          kind: "pdf",
+          name: file.name,
+          type: file.type || "application/pdf",
+          size: file.size,
+          text: pdf.text,
+          warning: pdf.warning,
+          pageCount: pdf.pageCount,
+          includedPages: pdf.includedPages,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Could not read this PDF";
+
+        return {
+          id: createId("attachment"),
+          kind: "pdf",
+          name: file.name,
+          type: file.type || "application/pdf",
+          size: file.size,
+          text: "",
+          warning: `Could not extract PDF text: ${message}`,
+        };
+      }
+    }
+
+    return {
+      id: createId("attachment"),
+      kind: "text",
+      name: file.name,
+      type: file.type || "application/octet-stream",
+      size: file.size,
+      text: "",
+      warning: "Unsupported file type",
+    };
+  }
+
+  async function addLibraryFiles(fileListInput: FileList | File[]) {
+    const folderId = activeFolder?.id || activeFolderId || "folder-general";
+    const nextFiles = await Promise.all(
+      Array.from(fileListInput).map(async (file) => {
+        const attachment = await parseFileAsAttachment(file);
+
+        return {
+          id: createId("file"),
+          folderId,
+          name: attachment.name,
+          type: attachment.type,
+          kind: attachment.kind,
+          size: attachment.size,
+          extractedText: attachment.text,
+          dataUrl: attachment.dataUrl,
+          warning: attachment.warning,
+          pageCount: attachment.pageCount,
+          includedPages: attachment.includedPages,
+          includedInContext: attachment.kind !== "image" && Boolean(attachment.text),
+          createdAt: Date.now(),
+        } satisfies LibraryFile;
+      })
+    );
+
+    updateFiles((currentFiles) => [...nextFiles, ...currentFiles]);
+    setFilesPanelOpen(true);
   }
 
   function removeAttachment(attachmentId: string) {
@@ -1601,6 +1849,109 @@ export default function Home() {
     }
 
     return "This model may not support image input.";
+  }
+
+  function selectFolder(folderId: string) {
+    setActiveFolderId(folderId);
+    saveActiveFolderId(folderId);
+    setActiveChatId(chats.find((chat) => chat.folderId === folderId)?.id || "");
+    setInput("");
+    setAttachments([]);
+    setCopiedResponse("");
+    setReviewPinsOpen(false);
+    cancelRenameChat();
+  }
+
+  function createFolder() {
+    const name = window.prompt("Folder name", "New Folder")?.trim();
+
+    if (!name) {
+      return;
+    }
+
+    const folder: WorkspaceFolder = {
+      id: createId("folder"),
+      name,
+      parentId: null,
+      createdAt: Date.now(),
+    };
+
+    updateFolders((currentFolders) => [...currentFolders, folder]);
+    setActiveFolderId(folder.id);
+    saveActiveFolderId(folder.id);
+    setActiveChatId("");
+  }
+
+  function startRenameFolder(folder: WorkspaceFolder) {
+    setEditingFolderId(folder.id);
+    setEditingFolderName(folder.name);
+  }
+
+  function saveRenameFolder(folderId: string) {
+    const name = editingFolderName.trim();
+
+    if (!name) {
+      setEditingFolderId("");
+      setEditingFolderName("");
+      return;
+    }
+
+    updateFolders((currentFolders) =>
+      currentFolders.map((folder) => (folder.id === folderId ? { ...folder, name } : folder))
+    );
+    setEditingFolderId("");
+    setEditingFolderName("");
+  }
+
+  function deleteFolder(folderId: string) {
+    if (folders.length <= 1) {
+      window.alert("Keep at least one folder.");
+      return;
+    }
+
+    const confirmed = window.confirm("Delete this folder? Chats and files in it will move to General.");
+
+    if (!confirmed) {
+      return;
+    }
+
+    const fallbackFolder = folders.find((folder) => folder.id !== folderId) || createDefaultFolder();
+    updateFolders((currentFolders) => currentFolders.filter((folder) => folder.id !== folderId));
+    updateChats((currentChats) =>
+      currentChats.map((chat) =>
+        chat.folderId === folderId ? { ...chat, folderId: fallbackFolder.id, updatedAt: Date.now() } : chat
+      )
+    );
+    updateFiles((currentFiles) =>
+      currentFiles.map((file) =>
+        file.folderId === folderId ? { ...file, folderId: fallbackFolder.id } : file
+      )
+    );
+    setActiveFolderId(fallbackFolder.id);
+    saveActiveFolderId(fallbackFolder.id);
+    setActiveChatId(chats.find((chat) => chat.folderId === fallbackFolder.id)?.id || "");
+  }
+
+  function toggleLibraryFileContext(fileId: string) {
+    updateFiles((currentFiles) =>
+      currentFiles.map((file) =>
+        file.id === fileId && file.extractedText
+          ? { ...file, includedInContext: !file.includedInContext }
+          : file
+      )
+    );
+  }
+
+  function moveLibraryFile(fileId: string, folderId: string) {
+    updateFiles((currentFiles) =>
+      currentFiles.map((file) =>
+        file.id === fileId ? { ...file, folderId } : file
+      )
+    );
+  }
+
+  function deleteLibraryFile(fileId: string) {
+    updateFiles((currentFiles) => currentFiles.filter((file) => file.id !== fileId));
   }
 
   function startRenameChat(chat: Chat) {
@@ -1638,6 +1989,7 @@ export default function Home() {
 
   function startNewChat() {
     setActiveChatId("");
+    setActiveFolderId(activeFolder?.id || activeFolderId || "folder-general");
     setInput("");
     setAttachments([]);
     setCopiedResponse("");
@@ -1651,7 +2003,12 @@ export default function Home() {
   }
 
   function selectChat(chatId: string) {
+    const chat = chats.find((currentChat) => currentChat.id === chatId);
     setActiveChatId(chatId);
+    if (chat?.folderId) {
+      setActiveFolderId(chat.folderId);
+      saveActiveFolderId(chat.folderId);
+    }
     setInput("");
     setAttachments([]);
     setCopiedResponse("");
@@ -1702,6 +2059,52 @@ export default function Home() {
         };
       })
     );
+  }
+
+  function buildFolderContextAttachments(folderId: string) {
+    const contextFiles = files.filter(
+      (file) => file.folderId === folderId && file.includedInContext && file.extractedText
+    );
+    const contextAttachments: Attachment[] = [];
+    let characterCount = 0;
+    let truncated = false;
+
+    for (const file of contextFiles) {
+      const remainingCharacters = FILE_CONTEXT_MAX_CHARACTERS - characterCount;
+
+      if (remainingCharacters <= 0) {
+        truncated = true;
+        break;
+      }
+
+      const text = file.extractedText || "";
+      const includedText =
+        text.length > remainingCharacters ? text.slice(0, remainingCharacters).trim() : text;
+
+      if (text.length > remainingCharacters) {
+        truncated = true;
+      }
+
+      contextAttachments.push({
+        id: createId("folder-context"),
+        kind: file.kind === "pdf" ? "pdf" : "text",
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        text: includedText,
+        warning: file.warning,
+        pageCount: file.pageCount,
+        includedPages: file.includedPages,
+        source: "folder-context",
+        fileId: file.id,
+      });
+      characterCount += includedText.length;
+    }
+
+    return {
+      attachments: contextAttachments,
+      warning: truncated ? "Some file context was truncated to reduce token usage." : "",
+    };
   }
 
   async function copyResponse(messageId: string, model: string, output = "") {
@@ -1892,6 +2295,11 @@ export default function Home() {
     }
 
     setActiveChatId(pin.chatId);
+    const sourceChat = chats.find((chat) => chat.id === pin.chatId);
+    if (sourceChat?.folderId) {
+      setActiveFolderId(sourceChat.folderId);
+      saveActiveFolderId(sourceChat.folderId);
+    }
     setReviewPinsOpen(false);
     setPinMenu(null);
 
@@ -1911,6 +2319,8 @@ export default function Home() {
   async function compareMoreResponses(chatId: string, message: ChatMessage) {
     const sourceChat = chats.find((chat) => chat.id === chatId);
     const conversationContext = buildConversationContext(sourceChat, message.id);
+    const folderContext = buildFolderContextAttachments(sourceChat?.folderId || activeFolderId);
+    setFileContextWarning(folderContext.warning);
     const missingModels = getMissingSelectedModelIds(message, compareModelIds);
     const unavailableResults = missingModels
       .map((model) => ({ model, message: getModelUnavailableMessage() }))
@@ -1960,7 +2370,7 @@ export default function Home() {
           prompt: message.prompt,
           models: availableModels,
           mode: "compare",
-          attachments: message.attachments || [],
+          attachments: [...folderContext.attachments, ...(message.attachments || [])],
           conversationContext,
           apiKeys: { openrouter: openRouterKey },
         }),
@@ -2017,7 +2427,9 @@ export default function Home() {
     const prompt = input.trim();
     const messageAttachments = attachments.filter((attachment) => attachment.kind !== "text" || attachment.text || attachment.warning);
     const fallbackTitle = prompt || messageAttachments[0]?.name || "New chat";
+    const chatFolderId = activeChat?.folderId || activeFolder?.id || activeFolderId || "folder-general";
     const conversationContext = buildConversationContext(activeChat);
+    const folderContext = buildFolderContextAttachments(chatFolderId);
     const unavailableResults = models
       .map((model) => ({ model, message: getModelUnavailableMessage() }))
       .filter((result) => result.message)
@@ -2028,6 +2440,7 @@ export default function Home() {
       return;
     }
 
+    setFileContextWarning(folderContext.warning);
     const chatId = activeChat?.id || createId("chat");
     const messageId = createId("message");
     const now = Date.now();
@@ -2052,14 +2465,17 @@ export default function Home() {
         ? {
             ...existingChat,
             title: existingChat.renamed ? existingChat.title : existingChat.title || fallbackTitle,
+            folderId: existingChat.folderId || chatFolderId,
             messages: [...existingChat.messages, message],
             updatedAt: now,
           }
         : {
             id: chatId,
+            folderId: chatFolderId,
             title: fallbackTitle,
             renamed: false,
             messages: [message],
+            createdAt: now,
             updatedAt: now,
           };
 
@@ -2084,7 +2500,7 @@ export default function Home() {
           prompt,
           models: availableModels,
           mode,
-          attachments: messageAttachments,
+          attachments: [...folderContext.attachments, ...messageAttachments],
           conversationContext,
           apiKeys: { openrouter: openRouterKey },
         }),
@@ -2185,9 +2601,23 @@ export default function Home() {
             <span className={sidebarCollapsed ? "lg:hidden" : ""}>New Chat</span>
           </button>
 
+          <input
+            ref={libraryFileInputRef}
+            type="file"
+            multiple
+            accept=".png,.jpg,.jpeg,.webp,.txt,.md,.csv,.pdf,image/png,image/jpeg,image/webp,text/plain,text/markdown,text/csv,application/pdf"
+            className="hidden"
+            onChange={(event) => {
+              if (event.target.files) {
+                void addLibraryFiles(event.target.files);
+                event.target.value = "";
+              }
+            }}
+          />
+
           <div className={sidebarCollapsed ? "mb-4 hidden space-y-2 lg:block" : "hidden"}>
             <div className="my-3 border-t border-[var(--app-border)]" />
-            {chats.slice(0, 8).map((chat) => (
+            {activeFolderChats.slice(0, 8).map((chat) => (
               <button
                 key={chat.id}
                 type="button"
@@ -2206,13 +2636,135 @@ export default function Home() {
           </div>
 
           <div className={`space-y-1.5 ${sidebarCollapsed ? "lg:hidden" : ""}`}>
-            {chats.length === 0 && (
+            <div className="mb-4 rounded-2xl border border-[var(--app-border)] bg-[var(--app-soft)] p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[var(--app-muted)]">
+                  Folders
+                </p>
+                <button
+                  type="button"
+                  onClick={createFolder}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--app-muted)] transition hover:bg-[var(--app-soft-hover)] hover:text-[var(--app-text)]"
+                  title="Create folder"
+                  aria-label="Create folder"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="space-y-1">
+                {folders.map((folder) => (
+                  <div
+                    key={folder.id}
+                    className={`group flex items-center gap-1 rounded-xl px-2 py-1.5 text-sm transition ${
+                      activeFolderId === folder.id
+                        ? "bg-[var(--app-panel)] text-[var(--app-text)]"
+                        : "text-[var(--app-muted)] hover:bg-[var(--app-soft-hover)] hover:text-[var(--app-text)]"
+                    }`}
+                  >
+                    {editingFolderId === folder.id ? (
+                      <input
+                        value={editingFolderName}
+                        autoFocus
+                        onChange={(event) => setEditingFolderName(event.target.value)}
+                        onBlur={() => saveRenameFolder(folder.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            saveRenameFolder(folder.id);
+                          }
+
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            setEditingFolderId("");
+                            setEditingFolderName("");
+                          }
+                        }}
+                        className="min-w-0 flex-1 rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] px-2 py-1 text-xs text-[var(--app-text)] outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => selectFolder(folder.id)}
+                        className="min-w-0 flex-1 truncate text-left"
+                      >
+                        {folder.name}
+                      </button>
+                    )}
+                    {editingFolderId !== folder.id && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => startRenameFolder(folder)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-lg opacity-70 transition hover:bg-[var(--app-soft-hover)] group-hover:opacity-100"
+                          title="Rename folder"
+                          aria-label="Rename folder"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteFolder(folder.id)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-red-500 opacity-70 transition hover:bg-red-500/10 group-hover:opacity-100"
+                          title="Delete folder"
+                          aria-label="Delete folder"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="mb-4 rounded-2xl border border-[var(--app-border)] bg-[var(--app-soft)] p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFilesPanelOpen((current) => !current)}
+                  className="text-xs font-semibold uppercase tracking-[0.14em] text-[var(--app-muted)] transition hover:text-[var(--app-text)]"
+                >
+                  Files · {activeFolderFiles.length}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => libraryFileInputRef.current?.click()}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--app-muted)] transition hover:bg-[var(--app-soft-hover)] hover:text-[var(--app-text)]"
+                  title="Upload files to folder"
+                  aria-label="Upload files to folder"
+                >
+                  <Paperclip className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              {filesPanelOpen && (
+                <div className="space-y-2">
+                  {activeFolderFiles.length === 0 && (
+                    <p className="rounded-xl border border-dashed border-[var(--app-border)] p-3 text-xs leading-5 text-[var(--app-muted)]">
+                      Upload PDFs, text files, or images into {activeFolder?.name || DEFAULT_FOLDER_NAME}.
+                    </p>
+                  )}
+                  {activeFolderFiles.map((file) => (
+                    <LibraryFileCard
+                      key={file.id}
+                      file={file}
+                      folders={folders}
+                      onToggle={() => toggleLibraryFileContext(file.id)}
+                      onMove={(folderId) => moveLibraryFile(file.id, folderId)}
+                      onDelete={() => deleteLibraryFile(file.id)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {activeFolderChats.length === 0 && (
               <p className="rounded-2xl border border-dashed border-[var(--app-border)] p-4 text-sm leading-6 text-[var(--app-muted)]">
-                Your conversations will appear here.
+                Conversations in {activeFolder?.name || DEFAULT_FOLDER_NAME} will appear here.
               </p>
             )}
 
-            {chats.map((chat) => (
+            {activeFolderChats.map((chat) => (
               <div
                 key={chat.id}
                 className={`group w-full rounded-2xl border px-3 py-2.5 text-left text-sm transition ${
@@ -2299,6 +2851,10 @@ export default function Home() {
                   <h1 className="mt-0.5 truncate text-lg font-semibold tracking-tight text-[var(--app-text)] sm:text-xl">
                     {activeChat?.title || "New comparison chat"}
                   </h1>
+                  <p className="mt-1 text-xs text-[var(--app-muted)]">
+                    Context: {activeFolder?.name || DEFAULT_FOLDER_NAME} · Using {activeContextFiles.length}{" "}
+                    {activeContextFiles.length === 1 ? "file" : "files"}
+                  </p>
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -2744,6 +3300,13 @@ export default function Home() {
                   title="Follow-up questions include recent messages, selected model responses, and recent file excerpts from this chat only."
                 >
                   Memory: using recent chat context
+                </p>
+              )}
+
+              {fileContextWarning && (
+                <p className="mt-1 flex items-center gap-2 px-3 text-xs text-amber-600 dark:text-amber-300">
+                  <AlertTriangle className="h-4 w-4" />
+                  {fileContextWarning}
                 </p>
               )}
 
